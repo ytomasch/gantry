@@ -1,0 +1,15 @@
+{
+  "name": "gantry",
+  "version": "0.1.0",
+  "description": "A client for the FlashForge-style 3D printer network protocol on port 8899, including the framed upload format that is not documented anywhere.",
+  "main": "src/index.js",
+  "bin": { "gantry": "bin/gantry" },
+  "scripts": {
+    "test": "node test/test.js",
+    "mock": "node mock/printer.js"
+  },
+  "keywords": ["3d-printing", "flashforge", "reverse-engineering", "protocol", "gcode"],
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "files": ["src", "bin", "mock", "README.md", "LICENSE"]
+}

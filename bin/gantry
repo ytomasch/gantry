@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Printer } = require('../src/client');
+const gx = require('../src/gx');
+
+const USAGE = `gantry — talk to a FlashForge-style printer on port 8899
+
+  gantry info                          machine name, model, firmware, build volume
+  gantry status                        temperatures, state, job progress, position
+  gantry upload <file> [--start]       send a .gx or .g; --start begins printing it
+  gantry print <remote-path>           start a file already on the printer
+  gantry light <on|off|r,g,b>
+  gantry pause | resume | cancel | home | cooldown
+  gantry wrap <in.gcode> <out.gx>      wrap raw g-code in a .gx container (offline)
+  gantry header <file.gx>              read a .gx header (offline)
+
+Options
+  --host <ip>        printer address (or set GANTRY_HOST)
+  --port <n>         default 8899
+  --window <n>       unacknowledged frames in flight during upload, default 8
+
+Everything is serialized: one connection, one command in flight. Do not run two
+of these at once against the same printer — see the README on wedging.
+`;
+
+const args = process.argv.slice(2);
+const flag = (name, fallback) => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+};
+const has = (name) => args.includes(`--${name}`);
+const positional = args.filter((a, i) => {
+  if (a.startsWith('--')) return false;
+  const prev = args[i - 1];
+  return !(prev && prev.startsWith('--') && !['--start'].includes(prev));
+});
+
+const cmd = positional[0];
+if (!cmd || has('help') || cmd === 'help') { process.stdout.write(USAGE); process.exit(0); }
+
+// Offline commands need no printer.
+if (cmd === 'wrap') {
+  const [, src, dst] = positional;
+  if (!src || !dst) { console.error('usage: gantry wrap <in.gcode> <out.gx>'); process.exit(2); }
+  const out = gx.wrapGcode(fs.readFileSync(src));
+  fs.writeFileSync(dst, out);
+  console.log(`wrote ${dst} — ${out.length} bytes, g-code at ${gx.GCODE_OFFSET}`);
+  process.exit(0);
+}
+if (cmd === 'header') {
+  const [, file] = positional;
+  if (!file) { console.error('usage: gantry header <file.gx>'); process.exit(2); }
+  console.log(JSON.stringify(gx.readHeader(fs.readFileSync(file)), null, 2));
+  process.exit(0);
+}
+
+const host = flag('host', process.env.GANTRY_HOST);
+if (!host) {
+  console.error('gantry: no printer address. Pass --host <ip> or set GANTRY_HOST.');
+  process.exit(2);
+}
+const printer = new Printer(host, {
+  port: parseInt(flag('port', '8899'), 10),
+});
+
+(async () => {
+  switch (cmd) {
+    case 'info':
+      console.log(JSON.stringify(strip(await printer.info()), null, 2));
+      break;
+
+    case 'status':
+      console.log(JSON.stringify(strip(await printer.status()), null, 2));
+      break;
+
+    case 'upload': {
+      const file = positional[1];
+      if (!file) { console.error('usage: gantry upload <file> [--start]'); process.exit(2); }
+      const data = fs.readFileSync(file);
+      const name = path.basename(file);
+      const start = has('start');
+      let lastPct = -1;
+      console.log(`${name}: ${data.length} bytes → ${host}${start ? '  (will START printing)' : ''}`);
+      const res = await printer.upload(name, data, {
+        start,
+        window: parseInt(flag('window', '8'), 10),
+        onProgress: ({ sent, total }) => {
+          const pct = Math.floor(sent / total * 100);
+          if (pct !== lastPct && pct % 5 === 0) { lastPct = pct; process.stderr.write(`\r  ${pct}%  ${sent}/${total} frames`); }
+        },
+      });
+      process.stderr.write('\r');
+      // acks counts every `ok` after M28 — the frames plus the M29/M602 replies.
+      console.log(`done: ${res.frames} frames sent, ${res.acks} ok replies, at ${res.path}`);
+      break;
+    }
+
+    case 'print': {
+      const remote = positional[1];
+      if (!remote) { console.error('usage: gantry print <remote-path>'); process.exit(2); }
+      await printer.start(remote);
+      console.log(`started ${remote}`);
+      break;
+    }
+
+    case 'light': {
+      const v = (positional[1] || 'on').toLowerCase();
+      if (v === 'off') await printer.light(0, 0, 0);
+      else if (v === 'on') await printer.light(255, 255, 255);
+      else {
+        const [r, g, b] = v.split(',').map((n) => parseInt(n, 10) || 0);
+        await printer.light(r, g, b);
+      }
+      console.log(`light ${v}`);
+      break;
+    }
+
+    case 'pause':    await printer.pause();    console.log('paused'); break;
+    case 'resume':   await printer.resume();   console.log('resumed'); break;
+    case 'cancel':   await printer.cancel();   console.log('cancelled'); break;
+    case 'home':     await printer.home();     console.log('homing'); break;
+    case 'cooldown': await printer.cooldown(); console.log('heaters off'); break;
+
+    default:
+      console.error(`gantry: unknown command "${cmd}"\n`);
+      process.stdout.write(USAGE);
+      process.exit(2);
+  }
+})().catch((e) => {
+  console.error(`gantry: ${e.message}`);
+  process.exit(1);
+});
+
+// The raw reply is useful when something is wrong, and noise when it is not.
+function strip(o) {
+  if (process.env.GANTRY_RAW) return o;
+  const { raw, ...rest } = o;
+  return rest;
+}

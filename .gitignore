@@ -1,0 +1,6 @@
+node_modules/
+capture/
+*.gx
+*.g
+*.log
+.DS_Store
